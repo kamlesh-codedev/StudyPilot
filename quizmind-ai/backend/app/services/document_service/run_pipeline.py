@@ -6,7 +6,7 @@ from text_cleaner import clean_pages
 
 
 def main() -> None:
-    extracted = extract_pdf("sample.pdf")
+    extracted = extract_pdf("studypilot_text_only_test.pdf")
     cleaned = clean_pages(extracted)
     chunks = chunk_pages(cleaned, document_id=1)
 
