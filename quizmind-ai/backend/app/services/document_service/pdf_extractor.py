@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+import pymupdf
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ def _bbox_overlaps(
 
 
 def _extract_page_blocks(
-    page: fitz.Page,
+    page: pymupdf.Page,
     table_bboxes: list[tuple[float, float, float, float]],
 ) -> tuple[str, list[TextBlock]]:
     """
@@ -172,8 +172,6 @@ def _resolve_headers_and_rows(
             max(len(r) for r in cleaned_rows),
         )
         headers = detected_names + [""] * (max_cols - len(detected_names))
-        # When `external` is True, PyMuPDF's header sits outside `tab.extract()` body rows,
-        # so all `cleaned_rows` are data rows. When `external` is False, row 0 was the header.
         body_source = cleaned_rows if is_external_header else cleaned_rows[1:]
         rows = [r + [""] * (max_cols - len(r)) for r in body_source]
         return headers, rows
@@ -185,7 +183,7 @@ def _resolve_headers_and_rows(
     return headers, body_rows
 
 
-def _extract_page_tables(page: fitz.Page, page_number: int) -> list[ExtractedTable]:
+def _extract_page_tables(page: pymupdf.Page, page_number: int) -> list[ExtractedTable]:
     """
     Extract tables from a page using PyMuPDF's `find_tables()`, logging any extraction errors.
     """
@@ -223,7 +221,7 @@ def _extract_page_tables(page: fitz.Page, page_number: int) -> list[ExtractedTab
     return extracted_tables
 
 
-def _validate_document(doc: fitz.Document, path: Path) -> None:
+def _validate_document(doc: pymupdf.Document, path: Path) -> None:
     """Validate that the PDF is readable, unencrypted, and contains extractable text."""
     if doc.is_encrypted:
         raise EncryptedPDFError(f"PDF is encrypted and requires a password: {path}")
@@ -258,7 +256,7 @@ def extract_pdf(pdf_path: str | Path, as_dict: bool = True) -> list[dict[str, An
 
     results: list[dict[str, Any] | PageExtraction] = []
 
-    with fitz.open(path) as doc:
+    with pymupdf.open(path) as doc:
         _validate_document(doc, path)
 
         for page_idx in range(len(doc)):
