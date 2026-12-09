@@ -1,0 +1,27 @@
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: quizmind_postgres
+
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: quizmind
+      POSTGRES_USER: quizmind_user
+      POSTGRES_PASSWORD: quizmind_password
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - quizmind_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quizmind_user -d quizmind"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  quizmind_data:
