@@ -1,10 +1,13 @@
 from __future__ import annotations
-
 import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+RAG_DIR = Path(__file__).resolve().parent
+SERVICES_DIR = RAG_DIR.parent
+
+sys.path.insert(0, str(SERVICES_DIR))
+sys.path.insert(0, str(RAG_DIR))
 
 from document_service.chunker import chunk_pages
 from context_builder import ContextBuilder
@@ -37,6 +40,8 @@ def main() -> None:
     extracted = extract_pdf(pdf_path)
     cleaned = clean_pages(extracted)
     chunks = chunk_pages(cleaned, document_id=DOCUMENT_ID, max_chars=800, overlap_chars=120)
+    if not chunks:
+        raise RuntimeError("No chunks extracted from the PDF.")
     print(f"Extracted {len(extracted)} pages -> created {len(chunks)} chunks.")
 
     # 2. Embed chunks using Gemini free-tier embeddings
@@ -52,14 +57,29 @@ def main() -> None:
         include_metadata_context=True,
     )
     embedded_chunks = embed_service.embed_chunks(chunks)
-    print(f"Embedded {len(embedded_chunks)} chunks (dim={len(embedded_chunks[0]['embedding'])}).")
+    if not embedded_chunks:
+        raise RuntimeError("No embeddings were generated.")
+
+    if len(embedded_chunks) != len(chunks):
+        raise RuntimeError("Embedding count does not match chunk count.")
+
+    embedding_dim = len(embedded_chunks[0]["embedding"])
+
+    if embedding_dim != DIMENSIONS:
+        raise RuntimeError(
+            f"Expected {DIMENSIONS} dimensions, got {embedding_dim}."
+        )
+    print(
+        f"Embedded {len(embedded_chunks)} chunks "
+        f"(dim={embedding_dim})."
+    )
 
     # 3. Store in PostgreSQL + pgvector (creates extension & table automatically)
     store = PgVectorStore(
         dsn=database_url,
         dimensions=DIMENSIONS,
         embedding_model=EMBEDDING_MODEL,
-        table_name="document_chunks",
+        table_name="document_chunks_e2e_test",
         use_hnsw=False,
     )
     upserted = store.upsert(embedded_chunks)
