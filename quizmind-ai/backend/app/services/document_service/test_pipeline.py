@@ -4,11 +4,20 @@ from pathlib import Path
 import fitz
 import pytest
 
-from chunker import chunk_pages
-from make_sample_pdf import build_sample_pdf
-from pdf_extractor import EmptyPDFError, EncryptedPDFError, extract_pdf
-from text_cleaner import clean_pages
+from backend.app.services.document_service.chunker import chunk_pages
 
+from backend.app.services.document_service.text_cleaner import clean_pages
+from backend.app.services.document_service.pdf_extractor import (
+    extract_pdf,
+    EmptyPDFError,
+    EncryptedPDFError,
+)
+from backend.app.services.document_service.make_sample_pdf import build_sample_pdf
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 @pytest.fixture
 def sample_pdf_path(tmp_path: Path) -> Path:

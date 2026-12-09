@@ -20,9 +20,8 @@ from vector_store import PgVectorStore
 from dotenv import load_dotenv
 load_dotenv()
 
-
-PDF_FILE = "sample.pdf"  # <-- Change to your notes PDF path
-DOCUMENT_ID = 1
+PDF_FILE = RAG_DIR.parent / "DBMS_Study_Material_for_StudyPilot.pdf"
+DOCUMENT_ID =101
 EMBEDDING_MODEL = "gemini-embedding-001"
 DIMENSIONS = 768
 
@@ -53,7 +52,7 @@ def main() -> None:
         provider=provider,
         batch_size=16,
         max_retries=3,
-        base_delay_seconds=1.5,
+        base_delay_seconds=40,
         include_metadata_context=True,
     )
     embedded_chunks = embed_service.embed_chunks(chunks)
@@ -91,7 +90,11 @@ def main() -> None:
         vector_store=store,
         default_top_k=4,
     )
-    test_query = "What are the key concepts and definitions covered in these notes?"
+    #test_query = "What are the key concepts and definitions covered in these notes?"
+
+    
+    #test_query = "Explain the difference between WHERE and HAVING clauses in SQL."
+    test_query = "What is the difference between INNER JOIN and LEFT JOIN in SQL?"
     hits = retriever.retrieve(query=test_query, top_k=4, document_id=DOCUMENT_ID)
     print(f"Retrieved {len(hits)} hits:")
     for i, hit in enumerate(hits, start=1):
@@ -103,8 +106,8 @@ def main() -> None:
     quiz_hits = retriever.retrieve_for_quiz_verification(
         question_or_claim=test_query,
         document_id=DOCUMENT_ID,
-        prefer_tables_first=True,
-        top_k=3,
+        prefer_tables_first=False,
+        top_k=4,
     )
 
     # 5. Build bounded context with citations
