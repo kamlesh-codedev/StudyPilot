@@ -471,6 +471,7 @@ class PgVectorStore(VectorStore):
         use_hnsw: bool = False,
         hnsw_m: int = 16,
         hnsw_ef_construction: int = 64,
+        ensure_schema: bool = True,
     ) -> None:
         if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
             raise VectorStoreError("dimensions must be a positive integer.")
@@ -488,7 +489,8 @@ class PgVectorStore(VectorStore):
         self.use_hnsw = bool(use_hnsw)
         self.hnsw_m = int(hnsw_m)
         self.hnsw_ef_construction = int(hnsw_ef_construction)
-        self._ensure_schema()
+        if ensure_schema:
+            self._ensure_schema()
 
     def _connect(self) -> Any:
         try:
@@ -560,10 +562,9 @@ class PgVectorStore(VectorStore):
             section_title TEXT NOT NULL DEFAULT 'General',
             content TEXT NOT NULL,
             embedding_model TEXT NOT NULL,
-            embedding vector({self.dimensions}) NOT NULL
+            embedding vector({self.dimensions}) NOT NULL,
+            UNIQUE (document_id, chunk_index)
         );
-        CREATE INDEX IF NOT EXISTS idx_{self.table_name}_doc_id
-            ON {self.table_name} (document_id);
         """
         hnsw_sql = (
             f"CREATE INDEX IF NOT EXISTS idx_{self.table_name}_embedding_hnsw "
