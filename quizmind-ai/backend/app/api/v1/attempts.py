@@ -142,6 +142,8 @@ def get_attempt_details(
 
         if is_submitted:
             answer_data["is_correct"] = answer.is_correct
+            answer_data["score"] = answer.score
+            answer_data["feedback"] = answer.feedback
 
         answers.append(answer_data)
 

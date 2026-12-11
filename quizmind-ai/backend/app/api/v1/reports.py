@@ -124,6 +124,8 @@ def build_report(
                 "selected_option": answer.selected_option,
                 "response_text": answer.response_text,
                 "is_correct": answer.is_correct,
+                "score": answer.score,
+                "feedback": answer.feedback,
                 "answered_at": answer.answered_at,
             }
         )

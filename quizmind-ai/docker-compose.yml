@@ -8,17 +8,17 @@ services:
 
     environment:
       POSTGRES_DB: quizmind
-      POSTGRES_USER: quizmind_user
-      POSTGRES_PASSWORD: quizmind_password
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
 
     ports:
-      - "5432:5432"
+      - "5433:5432"
 
     volumes:
       - quizmind_data:/var/lib/postgresql/data
 
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U quizmind_user -d quizmind"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d quizmind"]
       interval: 5s
       timeout: 5s
       retries: 5
