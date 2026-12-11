@@ -1,4 +1,7 @@
 
+from datetime import datetime, timezone
+from decimal import Decimal
+
 from fastapi import (
     APIRouter,
     Body,
@@ -14,8 +17,26 @@ from app.core.security import get_current_user
 
 from app.models.user import User
 from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
 from app.models.topic import Topic
 from app.models.quiz import Quiz
+from app.models.question import Question
+from app.models.attempt import QuizAttempt
+from app.models.answer import Answer
+from app.services.llm.llm_client import create_gemini_json_caller
+from app.services.quiz_service.persistence import (
+    evaluator_question,
+    generated_question_values,
+    resolve_submitted_option,
+)
+from app.services.quiz_service.quiz_evaluator import (
+    QuizEvaluationError,
+    QuizEvaluator,
+)
+from app.services.quiz_service.quiz_generator import (
+    QuizGenerationError,
+    QuizGenerator,
+)
 
 
 router = APIRouter(
@@ -112,9 +133,7 @@ def generate_quiz(
     db: Session = Depends(get_db_session),
 ):
     """
-    Generate a quiz for a topic belonging to the user.
-
-    Quiz generation itself is handled by the quiz service.
+    Generate and source-validate a quiz for a topic belonging to the user.
     """
 
     document_id = payload.get("document_id")
@@ -123,13 +142,21 @@ def generate_quiz(
     question_count = payload.get("question_count")
 
     # Validate required fields.
-    if not isinstance(document_id, int) or document_id <= 0:
+    if (
+        not isinstance(document_id, int)
+        or isinstance(document_id, bool)
+        or document_id <= 0
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A valid document_id is required.",
         )
 
-    if not isinstance(topic_id, int) or topic_id <= 0:
+    if (
+        not isinstance(topic_id, int)
+        or isinstance(topic_id, bool)
+        or topic_id <= 0
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A valid topic_id is required.",
@@ -145,15 +172,31 @@ def generate_quiz(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Difficulty must be easy, medium, or hard.",
             )
+        difficulty = difficulty.lower()
 
     if (
         not isinstance(question_count, int)
         or isinstance(question_count, bool)
-        or not 1 <= question_count <= 50
+        or not 1 <= question_count <= 20
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Question count must be between 1 and 50.",
+            detail="Question count must be between 1 and 20.",
+        )
+
+    question_types = payload.get("question_types")
+    if question_types is not None and (
+        not isinstance(question_types, list)
+        or not question_types
+        or not all(
+            isinstance(question_type, str)
+            and question_type in {"mcq", "true_false", "short_answer"}
+            for question_type in question_types
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="question_types must be a non-empty list of supported types.",
         )
 
     # Verify document ownership.
@@ -190,15 +233,119 @@ def generate_quiz(
             detail="Topic not found in the specified document.",
         )
 
-    # Service integration contract:
-    # generate_quiz(
-    #     document_id, topic_id, difficulty, question_count, user_id
-    # )
-
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Quiz generation service integration is pending.",
+    source_chunk_indices = sorted(
+        {
+            int(index)
+            for index in (topic.source_chunk_indices or [])
+            if not isinstance(index, bool)
+        }
     )
+    if not source_chunk_indices:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The selected topic has no source chunks for quiz generation.",
+        )
+
+    evidence_statement = (
+        select(DocumentChunk)
+        .where(
+            DocumentChunk.document_id == document_id,
+            DocumentChunk.chunk_index.in_(source_chunk_indices),
+        )
+        .order_by(DocumentChunk.chunk_index)
+    )
+    evidence_rows = db.scalars(evidence_statement).all()
+    if len(evidence_rows) != len(source_chunk_indices):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The selected topic's source chunks are incomplete.",
+        )
+
+    try:
+        llm_caller = create_gemini_json_caller()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    existing_prompts = db.scalars(
+        select(Question.prompt)
+        .join(Quiz, Quiz.id == Question.quiz_id)
+        .where(Quiz.topic_id == topic.id)
+    ).all()
+    evidence_chunks = [
+        {
+            "document_id": chunk.document_id,
+            "chunk_index": chunk.chunk_index,
+            "section_title": chunk.section_title,
+            "content": chunk.content,
+        }
+        for chunk in evidence_rows
+    ]
+
+    try:
+        generated = QuizGenerator(llm_caller=llm_caller).generate(
+            document_id=document_id,
+            topic={
+                "topic_id": topic.id,
+                "topic_name": topic.name,
+                "description": topic.description,
+            },
+            chunks=evidence_chunks,
+            num_questions=question_count,
+            question_types=question_types,
+            existing_questions=existing_prompts,
+            difficulty=difficulty,
+        )
+        validation = QuizEvaluator(llm_caller=llm_caller).validate_quiz(
+            document_id=document_id,
+            questions=generated["questions"],
+            evidence_chunks=evidence_chunks,
+        )
+    except (QuizGenerationError, QuizEvaluationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI quiz generation or source validation failed: {exc}",
+        ) from exc
+
+    validation_by_id = {
+        result["question_id"]: result
+        for result in validation["results"]
+    }
+    accepted_questions = [
+        question
+        for question in generated["questions"]
+        if validation_by_id.get(question["question_id"], {}).get("is_valid")
+    ]
+    if not accepted_questions:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The AI could not produce a quiz grounded in the selected topic.",
+        )
+
+    quiz = Quiz(
+        topic_id=topic.id,
+        quiz_type="standard",
+        difficulty=difficulty,
+        questions=[
+            Question(
+                position=position,
+                grounding_validation_passed=True,
+                **generated_question_values(question),
+            )
+            for position, question in enumerate(accepted_questions, start=1)
+        ],
+    )
+    db.add(quiz)
+    db.commit()
+    db.refresh(quiz)
+
+    return {
+        "success": True,
+        "message": "Quiz generated and source-validated successfully.",
+        "data": serialize_quiz_for_student(quiz),
+    }
 
 
 # --------------------------------------------------
@@ -230,6 +377,139 @@ def retrieve_quiz(
     }
 
 
+@router.get("/{quiz_id}/proof")
+def get_quiz_proof(
+    quiz_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+):
+    """Return source excerpts and persisted grounding checks, without answer keys."""
+    quiz = get_owned_quiz(
+        quiz_id=quiz_id,
+        user_id=current_user.id,
+        db=db,
+    )
+    topic = db.get(Topic, quiz.topic_id)
+    if topic is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The quiz topic no longer exists.",
+        )
+
+    source_indices = sorted(
+        {
+            int(index)
+            for question in quiz.questions
+            for index in (question.source_chunk_indices or [])
+            if not isinstance(index, bool)
+        }
+    )
+    evidence_rows = []
+    if source_indices:
+        evidence_rows = db.scalars(
+            select(DocumentChunk).where(
+                DocumentChunk.document_id == topic.document_id,
+                DocumentChunk.chunk_index.in_(source_indices),
+            )
+        ).all()
+    evidence_by_index = {
+        chunk.chunk_index: chunk
+        for chunk in evidence_rows
+    }
+    missing_indices = set(source_indices) - set(evidence_by_index)
+    if missing_indices:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Some quiz source chunks are no longer available.",
+        )
+
+    proof_questions = []
+    all_validated = bool(quiz.questions)
+    for question in sorted(quiz.questions, key=lambda item: item.position):
+        question_sources = [
+            evidence_by_index[index]
+            for index in question.source_chunk_indices or []
+            if index in evidence_by_index
+        ]
+        question_validated = (
+            question.grounding_validation_passed and bool(question_sources)
+        )
+        all_validated = all_validated and question_validated
+        proof_questions.append(
+            {
+                "question_id": question.id,
+                "position": question.position,
+                "prompt": question.prompt,
+                "grounding_validation_passed": question_validated,
+                "source_chunks": [
+                    {
+                        "chunk_index": chunk.chunk_index,
+                        "page_number": chunk.page_number,
+                        "section_title": chunk.section_title,
+                        "content_type": chunk.content_type,
+                        "excerpt": chunk.content[:1000],
+                        "excerpt_truncated": len(chunk.content) > 1000,
+                    }
+                    for chunk in question_sources
+                ],
+            }
+        )
+
+    return {
+        "success": True,
+        "message": "Quiz source evidence retrieved successfully.",
+        "data": {
+            "quiz_id": quiz.id,
+            "topic_id": quiz.topic_id,
+            "validation_method": "AI source-grounding check during generation",
+            "all_questions_validated": all_validated,
+            "questions": proof_questions,
+        },
+    }
+
+
+@router.post(
+    "/{quiz_id}/attempts",
+    status_code=status.HTTP_201_CREATED,
+)
+def start_quiz_attempt(
+    quiz_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+):
+    """Create an in-progress attempt so elapsed time is measured correctly."""
+    quiz = get_owned_quiz(
+        quiz_id=quiz_id,
+        user_id=current_user.id,
+        db=db,
+    )
+    if not quiz.questions:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A quiz without questions cannot be started.",
+        )
+
+    attempt = QuizAttempt(
+        quiz_id=quiz.id,
+        user_id=current_user.id,
+        status="in_progress",
+        started_at=datetime.now(timezone.utc),
+    )
+    db.add(attempt)
+    db.commit()
+    db.refresh(attempt)
+    return {
+        "success": True,
+        "message": "Quiz attempt started successfully.",
+        "data": {
+            "attempt_id": attempt.id,
+            "quiz_id": attempt.quiz_id,
+            "status": attempt.status,
+            "started_at": attempt.started_at,
+        },
+    }
+
+
 # --------------------------------------------------
 # 3. SUBMIT QUIZ ANSWERS
 # --------------------------------------------------
@@ -242,9 +522,10 @@ def submit_quiz(
     db: Session = Depends(get_db_session),
 ):
     """
-    Submit answers for evaluation.
+    Submit and evaluate answers, then persist the completed attempt.
 
-    Evaluation and attempt creation are handled by the quiz service.
+    Include an in-progress attempt_id to preserve the original start time.
+    If omitted, a new attempt is created and completed in this request.
     """
 
     quiz = get_owned_quiz(
@@ -253,19 +534,53 @@ def submit_quiz(
         db=db,
     )
 
+    raw_attempt_id = payload.get("attempt_id")
+    attempt: QuizAttempt | None = None
+    if raw_attempt_id is not None:
+        if (
+            not isinstance(raw_attempt_id, int)
+            or isinstance(raw_attempt_id, bool)
+            or raw_attempt_id <= 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="attempt_id must be a positive integer.",
+            )
+        attempt = db.scalar(
+            select(QuizAttempt).where(
+                QuizAttempt.id == raw_attempt_id,
+                QuizAttempt.quiz_id == quiz.id,
+                QuizAttempt.user_id == current_user.id,
+            )
+        )
+        if attempt is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="In-progress attempt not found.",
+            )
+        if attempt.status != "in_progress" or attempt.submitted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This quiz attempt has already been completed.",
+            )
+
     answers = payload.get("answers")
 
-    if not isinstance(answers, list) or not answers:
+    if not isinstance(answers, list):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="At least one answer is required.",
+            detail="answers must be a list.",
         )
 
     valid_question_ids = {
         question.id for question in quiz.questions
     }
 
-    submitted_question_ids = set()
+    questions_by_id = {
+        question.id: question
+        for question in quiz.questions
+    }
+    submitted_answers: dict[int, dict[str, str]] = {}
 
     for answer in answers:
         if not isinstance(answer, dict):
@@ -286,13 +601,11 @@ def submit_quiz(
                 detail="An answer contains an invalid question_id.",
             )
 
-        if question_id in submitted_question_ids:
+        if question_id in submitted_answers:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Duplicate answers for the same question are not allowed.",
             )
-
-        submitted_question_ids.add(question_id)
 
         selected_option = answer.get("selected_option")
         response_text = answer.get("response_text")
@@ -325,17 +638,178 @@ def submit_quiz(
                 detail="Each answer must contain a selected_option or response_text.",
             )
 
-    # Service integration contract:
-    # evaluate_quiz(quiz_id, user_id, answers)
-    #
-    # The service is responsible for:
-    # - Creating the quiz attempt.
-    # - Saving submitted answers.
-    # - Evaluating answers.
-    # - Calculating the score.
-    # - Returning the evaluation result.
+        question = questions_by_id[question_id]
+        normalized_answer: dict[str, str] = {}
+        if selected_option is not None:
+            if not selected_option.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="selected_option cannot be empty.",
+                )
+            if question.question_type == "short_answer":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Short-answer questions require response_text.",
+                )
+            try:
+                student_answer = resolve_submitted_option(
+                    question,
+                    selected_option.strip(),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+            normalized_answer["selected_option"] = selected_option.strip()
+            normalized_answer["student_answer"] = student_answer
+        else:
+            if question.question_type != "short_answer":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Choice questions require selected_option.",
+                )
+            response_text = response_text.strip()
+            if not response_text:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="response_text cannot be empty.",
+                )
+            if len(response_text) > 10_000:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="response_text cannot exceed 10000 characters.",
+                )
+            normalized_answer["response_text"] = response_text
+            normalized_answer["student_answer"] = response_text
+        submitted_answers[question_id] = normalized_answer
 
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Quiz evaluation service integration is pending.",
+    topic = db.get(Topic, quiz.topic_id)
+    if topic is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The quiz topic no longer exists.",
+        )
+
+    cited_chunk_indices = sorted(
+        {
+            int(index)
+            for question in quiz.questions
+            for index in (question.source_chunk_indices or [])
+            if not isinstance(index, bool)
+        }
     )
+    if not cited_chunk_indices:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The quiz has no persisted source evidence for evaluation.",
+        )
+
+    evidence_rows = db.scalars(
+        select(DocumentChunk).where(
+            DocumentChunk.document_id == topic.document_id,
+            DocumentChunk.chunk_index.in_(cited_chunk_indices),
+        )
+    ).all()
+    if len(evidence_rows) != len(cited_chunk_indices):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The quiz's source evidence is incomplete.",
+        )
+
+    has_short_answers = any(
+        question.question_type == "short_answer"
+        and submitted_answers.get(question.id, {}).get("student_answer")
+        for question in quiz.questions
+    )
+    try:
+        llm_caller = create_gemini_json_caller() if has_short_answers else None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    evidence_chunks = [
+        {
+            "document_id": chunk.document_id,
+            "chunk_index": chunk.chunk_index,
+            "section_title": chunk.section_title,
+            "content": chunk.content,
+        }
+        for chunk in evidence_rows
+    ]
+    evaluator = QuizEvaluator(llm_caller=llm_caller)
+    try:
+        evaluation = evaluator.evaluate_submission(
+            document_id=topic.document_id,
+            questions=[
+                evaluator_question(question)
+                for question in quiz.questions
+            ],
+            submissions=[
+                {
+                    "question_id": str(question.id),
+                    "student_answer": submitted_answers.get(
+                        question.id, {}
+                    ).get("student_answer", ""),
+                }
+                for question in quiz.questions
+            ],
+            evidence_chunks=evidence_chunks,
+        )
+    except (QuizEvaluationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Quiz evaluation failed: {exc}",
+        ) from exc
+
+    results_by_id = {
+        int(result["question_id"]): result
+        for result in evaluation["results"]
+    }
+    now = datetime.now(timezone.utc)
+    if attempt is None:
+        attempt = QuizAttempt(
+            quiz_id=quiz.id,
+            user_id=current_user.id,
+            status="in_progress",
+            started_at=now,
+        )
+        db.add(attempt)
+    db.flush()
+    attempt.status = "submitted"
+    attempt.score = Decimal(str(evaluation["percentage"]))
+    attempt.submitted_at = now
+
+    for question in quiz.questions:
+        submitted = submitted_answers.get(question.id, {})
+        result = results_by_id[question.id]
+        db.add(
+            Answer(
+                attempt_id=attempt.id,
+                question_id=question.id,
+                selected_option=submitted.get("selected_option"),
+                response_text=submitted.get("response_text"),
+                is_correct=result["is_correct"],
+                score=Decimal(str(result["score"])),
+                feedback=result["feedback"],
+            )
+        )
+
+    db.commit()
+    db.refresh(attempt)
+    return {
+        "success": True,
+        "message": "Quiz submitted and evaluated successfully.",
+        "data": {
+            "attempt_id": attempt.id,
+            "quiz_id": quiz.id,
+            "status": attempt.status,
+            "score": float(attempt.score or 0),
+            "passed": evaluation["passed"],
+            "correct_count": evaluation["correct_count"],
+            "total_questions": evaluation["total_questions"],
+            "results": evaluation["results"],
+        },
+    }

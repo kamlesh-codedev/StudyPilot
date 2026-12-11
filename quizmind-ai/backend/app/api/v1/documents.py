@@ -1,6 +1,9 @@
 
+from pathlib import PureWindowsPath
+
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -12,10 +15,14 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db_session
 from app.core.security import get_current_user
-
 from app.models.user import User
 from app.models.document import Document
 from app.models.topic import Topic
+from app.services.document_service.processor import process_document
+from app.services.document_service.storage import (
+    PDFUploadTooLargeError,
+    store_pdf_upload,
+)
 
 
 router = APIRouter(
@@ -95,14 +102,13 @@ def serialize_topic(topic: Topic) -> dict:
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def upload_document(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
 ):
     """
-    Accept a PDF upload.
-
-    File storage, database record creation, and background
-    processing will be integrated with the document service.
+    Store a PDF, create its pending record, and schedule processing.
     """
 
     if not file.filename:
@@ -111,7 +117,19 @@ async def upload_document(
             detail="Filename is required.",
         )
 
-    if not file.filename.lower().endswith(".pdf"):
+    filename = PureWindowsPath(file.filename).name
+    filename = "".join(
+        character
+        for character in filename
+        if ord(character) >= 32 and ord(character) != 127
+    ).strip()
+    if not filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Filename is required.",
+        )
+
+    if not filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only PDF files are allowed.",
@@ -127,11 +145,39 @@ async def upload_document(
             detail="Invalid PDF file.",
         )
 
-    # The document service has not been implemented yet.
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Document upload service is not integrated yet.",
+    try:
+        storage_key, storage_path, _size = await store_pdf_upload(file)
+    except PDFUploadTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+
+    document = Document(
+        owner_id=current_user.id,
+        filename=filename[:255],
+        storage_key=storage_key,
+        status="pending",
     )
+    try:
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+    except Exception:
+        db.rollback()
+        storage_path.unlink(missing_ok=True)
+        raise
+
+    background_tasks.add_task(
+        process_document,
+        document.id,
+        storage_key,
+    )
+    return {
+        "success": True,
+        "message": "PDF uploaded; document processing has started.",
+        "data": serialize_document(document),
+    }
 
 
 # --------------------------------------------------
