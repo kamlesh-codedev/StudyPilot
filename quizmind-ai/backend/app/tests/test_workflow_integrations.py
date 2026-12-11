@@ -573,6 +573,199 @@ def test_generate_endpoint_stores_only_source_validated_questions(monkeypatch) -
     assert "correct_answer" not in response["data"]["questions"][0]
 
 
+def test_generate_endpoint_adapts_to_attempt_history_and_reuses_missed_question(
+    monkeypatch,
+) -> None:
+    document = SimpleNamespace(id=5, owner_id=3, status="ready")
+    topic = SimpleNamespace(
+        id=4,
+        document_id=5,
+        name="Database Systems",
+        description="Database concepts",
+        source_chunk_indices=[0, 1],
+    )
+    evidence = [
+        SimpleNamespace(
+            document_id=5,
+            chunk_index=0,
+            section_title="Normalization",
+            content="Normalization reduces redundant data.",
+        ),
+        SimpleNamespace(
+            document_id=5,
+            chunk_index=1,
+            section_title="Indexing",
+            content="Indexes support faster lookup.",
+        ),
+    ]
+    previous_question = Question(
+        id=20,
+        position=1,
+        question_type="multiple_choice",
+        prompt="What does normalization reduce?",
+        options=[
+            {"key": "A", "text": "Redundancy"},
+            {"key": "B", "text": "Availability"},
+            {"key": "C", "text": "Index size"},
+            {"key": "D", "text": "Query syntax"},
+        ],
+        correct_option="A",
+        correct_answer="Redundancy",
+        explanation="The source describes reducing redundant data.",
+        source_chunk_indices=[0],
+        grounding_validation_passed=True,
+    )
+    previous_question.id = 20
+    previous_question.quiz_id = 9
+    previous_quiz_question = Question(
+        id=21,
+        quiz_id=9,
+        position=2,
+        question_type="multiple_choice",
+        prompt="What does an index support?",
+        options=[
+            {"key": "A", "text": "Faster lookup"},
+            {"key": "B", "text": "Normalization"},
+            {"key": "C", "text": "Redundancy"},
+            {"key": "D", "text": "Transactions"},
+        ],
+        correct_option="A",
+        correct_answer="Faster lookup",
+        explanation="The source describes faster lookup.",
+        source_chunk_indices=[1],
+        grounding_validation_passed=True,
+    )
+    old_attempt = SimpleNamespace(
+        id=30,
+        submitted_at=datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    incorrect_answer = SimpleNamespace(is_correct=False)
+
+    class FakeDB:
+        def __init__(self) -> None:
+            self.scalar_calls = 0
+            self.scalars_calls = 0
+            self.quiz = None
+
+        def scalar(self, _statement):
+            self.scalar_calls += 1
+            return document if self.scalar_calls == 1 else topic
+
+        def scalars(self, _statement):
+            self.scalars_calls += 1
+            rows = (
+                evidence
+                if self.scalars_calls == 1
+                else [previous_question, previous_quiz_question]
+            )
+            return SimpleNamespace(all=lambda: rows)
+
+        def execute(self, _statement):
+            assert "quiz_attempts.user_id" in str(_statement)
+            return SimpleNamespace(
+                all=lambda: [(old_attempt, previous_question, incorrect_answer)]
+            )
+
+        def add(self, quiz) -> None:
+            self.quiz = quiz
+            quiz.id = 12
+            quiz.created_at = datetime.now(timezone.utc)
+            for index, question in enumerate(quiz.questions, start=30):
+                question.id = index
+
+        def commit(self) -> None:
+            return None
+
+        def refresh(self, _quiz) -> None:
+            return None
+
+    class FakeGenerator:
+        requested: list[tuple[int, int]] = []
+
+        def __init__(self, *, llm_caller) -> None:
+            assert llm_caller is not None
+
+        def generate(self, *, document_id, chunks, num_questions, **_kwargs):
+            chunk_index = chunks[0]["chunk_index"]
+            self.requested.append((chunk_index, num_questions))
+            return {
+                "questions": [
+                    {
+                        "question_id": f"Q{index}",
+                        "question_type": "mcq",
+                        "question": (
+                            f"New question {index} about chunk {chunk_index}?"
+                        ),
+                        "options": ["Correct", "Wrong 1", "Wrong 2", "Wrong 3"],
+                        "correct_answer": "Correct",
+                        "explanation": "Supported by the cited study material.",
+                        "source_chunk_indices": [chunk_index],
+                    }
+                    for index in range(1, num_questions + 1)
+                ]
+            }
+
+    class FakeEvaluator:
+        received_questions = []
+        received_evidence = []
+
+        def __init__(self, *, llm_caller) -> None:
+            assert llm_caller is not None
+
+        def validate_quiz(self, *, questions, evidence_chunks, **_kwargs):
+            type(self).received_questions = questions
+            type(self).received_evidence = evidence_chunks
+            available_indices = {
+                chunk["chunk_index"] for chunk in evidence_chunks
+            }
+            return {
+                "results": [
+                    {
+                        "question_id": question["question_id"],
+                        "is_valid": bool(question["source_chunk_indices"])
+                        and set(question["source_chunk_indices"]).issubset(
+                            available_indices
+                        ),
+                    }
+                    for question in questions
+                ]
+            }
+
+    FakeGenerator.requested = []
+    FakeEvaluator.received_questions = []
+    FakeEvaluator.received_evidence = []
+    fake_db = FakeDB()
+    monkeypatch.setattr(quiz_api, "create_gemini_json_caller", lambda: object())
+    monkeypatch.setattr(quiz_api, "QuizGenerator", FakeGenerator)
+    monkeypatch.setattr(quiz_api, "QuizEvaluator", FakeEvaluator)
+
+    response = quiz_api.generate_quiz(
+        payload={
+            "document_id": 5,
+            "topic_id": 4,
+            "question_count": 4,
+        },
+        current_user=SimpleNamespace(id=3),
+        db=fake_db,
+    )
+
+    saved_quiz = fake_db.quiz
+    assert response["data"]["quiz_id"] == 12
+    assert saved_quiz.quiz_type == "adaptive"
+    assert len(saved_quiz.questions) == 4
+    assert sum(count for _, count in FakeGenerator.requested) == 3
+    assert any(question.prompt == previous_question.prompt for question in saved_quiz.questions)
+    assert all(question.grounding_validation_passed for question in saved_quiz.questions)
+    assert all(
+        set(question.source_chunk_indices).issubset({0, 1})
+        for question in saved_quiz.questions
+    )
+    assert len({question.prompt for question in saved_quiz.questions}) == 4
+    assert {
+        chunk["chunk_index"] for chunk in FakeEvaluator.received_evidence
+    } == {0, 1}
+
+
 def test_quiz_proof_returns_grounding_and_source_without_answer_keys(
     monkeypatch,
 ) -> None:

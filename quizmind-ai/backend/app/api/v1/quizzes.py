@@ -1,6 +1,7 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -28,6 +29,13 @@ from app.services.quiz_service.persistence import (
     evaluator_question,
     generated_question_values,
     resolve_submitted_option,
+)
+from app.services.quiz_service.adaptive_learning import (
+    adjusted_generated_counts,
+    allocate_question_counts,
+    analyze_learning_progress,
+    build_concept_buckets,
+    select_reusable_questions,
 )
 from app.services.quiz_service.quiz_evaluator import (
     QuizEvaluationError,
@@ -269,11 +277,12 @@ def generate_quiz(
             detail=str(exc),
         ) from exc
 
-    existing_prompts = db.scalars(
-        select(Question.prompt)
+    previous_questions = db.scalars(
+        select(Question)
         .join(Quiz, Quiz.id == Question.quiz_id)
         .where(Quiz.topic_id == topic.id)
     ).all()
+    existing_prompts = [question.prompt for question in previous_questions]
     evidence_chunks = [
         {
             "document_id": chunk.document_id,
@@ -283,21 +292,150 @@ def generate_quiz(
         }
         for chunk in evidence_rows
     ]
+    section_by_chunk = {
+        chunk.chunk_index: str(chunk.section_title or "General")
+        for chunk in evidence_rows
+    }
+
+    learning_profile: dict[str, dict[str, Any]] = {}
+    outcomes_by_question: dict[int, list[bool]] = {}
+    if previous_questions:
+        history_statement = (
+            select(QuizAttempt, Question, Answer)
+            .join(Quiz, Quiz.id == QuizAttempt.quiz_id)
+            .join(Question, Question.quiz_id == Quiz.id)
+            .join(
+                Answer,
+                (Answer.attempt_id == QuizAttempt.id)
+                & (Answer.question_id == Question.id),
+            )
+            .where(
+                Quiz.topic_id == topic.id,
+                QuizAttempt.user_id == current_user.id,
+                QuizAttempt.submitted_at.is_not(None),
+            )
+            .order_by(
+                QuizAttempt.submitted_at.asc(),
+                QuizAttempt.id.asc(),
+                Question.position.asc(),
+            )
+        )
+        history_rows = db.execute(history_statement).all()
+        attempts_by_id: dict[int, dict[str, Any]] = {}
+        for attempt, question, answer in history_rows:
+            attempt_data = attempts_by_id.setdefault(
+                attempt.id,
+                {"submitted_at": attempt.submitted_at, "answers": []},
+            )
+            attempt_data["answers"].append(
+                {
+                    "is_correct": answer.is_correct,
+                    "source_chunk_indices": question.source_chunk_indices or [],
+                }
+            )
+            if isinstance(answer.is_correct, bool):
+                outcomes_by_question.setdefault(question.id, []).append(
+                    answer.is_correct
+                )
+
+        learning_profile = analyze_learning_progress(
+            list(attempts_by_id.values()),
+            section_by_chunk,
+            topic.name,
+        )
 
     try:
-        generated = QuizGenerator(llm_caller=llm_caller).generate(
-            document_id=document_id,
-            topic={
-                "topic_id": topic.id,
-                "topic_name": topic.name,
-                "description": topic.description,
-            },
-            chunks=evidence_chunks,
-            num_questions=question_count,
-            question_types=question_types,
-            existing_questions=existing_prompts,
-            difficulty=difficulty,
-        )
+        if learning_profile:
+            concept_buckets = build_concept_buckets(
+                evidence_chunks,
+                learning_profile,
+            )
+            allocated_counts = allocate_question_counts(
+                question_count,
+                list(concept_buckets),
+            )
+            reuse_limit = (
+                min(question_count - 1, max(1, question_count // 4))
+                if question_count > 1 and "weak" in allocated_counts
+                else 0
+            )
+            reusable_questions = select_reusable_questions(
+                previous_questions,
+                outcomes_by_question,
+                learning_profile,
+                section_by_chunk,
+                min(reuse_limit, allocated_counts.get("weak", 0)),
+                set(question_types) if question_types is not None else None,
+            )
+            questions = []
+            for question in reusable_questions:
+                previous = evaluator_question(question)
+                questions.append(
+                    {
+                        "question_id": f"Q{len(questions) + 1}",
+                        "question_type": previous["question_type"],
+                        "question": previous["question"],
+                        "options": previous["options"],
+                        "correct_answer": previous["correct_answer"],
+                        "explanation": previous["explanation"],
+                        "source_chunk_indices": previous["source_chunk_indices"],
+                    }
+                )
+
+            generated_counts = adjusted_generated_counts(
+                allocated_counts,
+                len(reusable_questions),
+            )
+            generator = QuizGenerator(llm_caller=llm_caller)
+            for bucket_name, target_count in generated_counts.items():
+                if target_count <= 0:
+                    continue
+                bucket = concept_buckets[bucket_name]
+                concept_names = bucket["concepts"]
+                focus = (
+                    f"Prioritize these {bucket_name} concepts in listed order: "
+                    f"{', '.join(concept_names)}."
+                    if concept_names
+                    else f"Create important general review questions for {topic.name}."
+                )
+                description = " ".join(
+                    part for part in (topic.description or "", focus) if part
+                )
+                generated_batch = generator.generate(
+                    document_id=document_id,
+                    topic={
+                        "topic_id": topic.id,
+                        "topic_name": topic.name,
+                        "description": description,
+                    },
+                    chunks=bucket["chunks"],
+                    num_questions=target_count,
+                    question_types=question_types,
+                    existing_questions=existing_prompts,
+                    difficulty=difficulty,
+                )
+                for question in generated_batch["questions"]:
+                    question["question_id"] = f"Q{len(questions) + 1}"
+                    questions.append(question)
+                    existing_prompts.append(question["question"])
+
+            generated = {
+                "questions": questions,
+            }
+        else:
+            generated = QuizGenerator(llm_caller=llm_caller).generate(
+                document_id=document_id,
+                topic={
+                    "topic_id": topic.id,
+                    "topic_name": topic.name,
+                    "description": topic.description,
+                },
+                chunks=evidence_chunks,
+                num_questions=question_count,
+                question_types=question_types,
+                existing_questions=existing_prompts,
+                difficulty=difficulty,
+            )
         validation = QuizEvaluator(llm_caller=llm_caller).validate_quiz(
             document_id=document_id,
             questions=generated["questions"],
@@ -326,7 +464,7 @@ def generate_quiz(
 
     quiz = Quiz(
         topic_id=topic.id,
-        quiz_type="standard",
+        quiz_type="adaptive" if learning_profile else "standard",
         difficulty=difficulty,
         questions=[
             Question(

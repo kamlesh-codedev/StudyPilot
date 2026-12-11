@@ -39,6 +39,14 @@ questions only from the selected topic's saved source chunks and validates each
 question against those chunks before persistence. `GET /api/v1/quizzes/{quiz_id}`
 does not reveal correct answers.
 
+After the student has submitted attempts for the selected topic, subsequent
+generation automatically uses that student's accuracy, recent performance, and
+repeated mistakes to target weak, moderate, and mastered concepts. Adaptive
+quizzes aim for a 60/25/15 weak/moderate/general question mix, may reuse a
+limited number of previously missed questions, and still validate every question
+against the topic's saved source chunks. The complete previous quiz is never
+reused.
+
 To inspect why a saved question was accepted, call
 `GET /api/v1/quizzes/{quiz_id}/proof`. It returns each prompt's persisted
 grounding-validation result and cited chunk excerpts with page and section
